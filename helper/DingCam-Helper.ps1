@@ -167,6 +167,7 @@ if (-not $wow -and -not $Check) {
 Add-Type -Namespace DingCam -Name Keys -MemberDefinition @'
 [DllImport("user32.dll")] public static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
 [DllImport("user32.dll")] public static extern uint MapVirtualKey(uint code, uint mapType);
+[DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vk);
 '@
 
 # WoW's .tga screenshot -> .jpg (uncompressed or RLE, 24 or 32 bit), so no outside converter is needed.
@@ -330,14 +331,33 @@ if ($Check) {
     exit
 }
 
+# Pressed keys mix with whatever the player is holding: Alt+F10 (save a clip) pressed while Shift is held for a
+# Shift-bound ability arrives as Alt+Shift+F10, NVIDIA's Instant Replay ON/OFF shortcut, and replay goes off.
+# So: wait (up to 3 s) until no other modifier is held. If one still is, lift it just for the shortcut. It isn't
+# pressed again afterwards (a re-press could leave it stuck down if the player let go meanwhile); the player's next
+# press of that key works as normal.
+$script:modKeys = @{ Shift = @(0x10, 0xA0, 0xA1); Ctrl = @(0x11, 0xA2, 0xA3); Alt = @(0x12, 0xA4, 0xA5); Win = @(0x5B, 0x5C) }
+function Get-HeldModifiers($vks) {
+    $held = @()
+    foreach ($g in $script:modKeys.Values) {
+        if ($vks | ? { $g -contains $_ }) { continue }   # this modifier is part of the shortcut itself
+        $held += @($g | ? { [DingCam.Keys]::GetAsyncKeyState($_) -band 0x8000 })
+    }
+    , $held
+}
+function Send-Key($vk, [bool]$up) { [DingCam.Keys]::keybd_event([byte]$vk, [byte][DingCam.Keys]::MapVirtualKey($vk, 0), $(if ($up) { 2 } else { 0 }), [UIntPtr]::Zero) }
 function Send-Keys($vks) {
-    foreach ($vk in $vks) {
-        [DingCam.Keys]::keybd_event([byte]$vk, [byte][DingCam.Keys]::MapVirtualKey($vk, 0), 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 40
+    $until = (Get-Date).AddSeconds(3)
+    $held = Get-HeldModifiers $vks
+    while ($held.Count -and (Get-Date) -lt $until) { Start-Sleep -Milliseconds 50; $held = Get-HeldModifiers $vks }
+    if ($held.Count) {
+        Log "A key was still held 3 s later ($(($held | % { '0x{0:X2}' -f $_ }) -join ', ')): lifted it so the shortcut stays $(Format-Hotkey $vks)."
+        foreach ($vk in $held) { Send-Key $vk $true }
+        Start-Sleep -Milliseconds 40
     }
+    foreach ($vk in $vks) { Send-Key $vk $false; Start-Sleep -Milliseconds 40 }
     Start-Sleep -Milliseconds 40
-    for ($i = $vks.Count - 1; $i -ge 0; $i--) {
-        [DingCam.Keys]::keybd_event([byte]$vks[$i], [byte][DingCam.Keys]::MapVirtualKey($vks[$i], 0), 2, [UIntPtr]::Zero); Start-Sleep -Milliseconds 40
-    }
+    for ($i = $vks.Count - 1; $i -ge 0; $i--) { Send-Key $vks[$i] $true; Start-Sleep -Milliseconds 40 }
 }
 
 # How many seconds the recorder keeps (its Instant Replay / Replay Buffer length), or 0 when it can't be read:
@@ -415,7 +435,9 @@ function Save-Clip($dingTime) {
     }
     if ($rec -ne 'obs' -and -not $clip) {   # NVIDIA / AMD: press the save hotkey, then watch the clip folder
         $keys = @(Get-SaveKeys $rec)
+        if ($rec -eq 'nvidia') { Read-ReplayState; $irBefore = $script:irActual }   # replay state just before our press
         if ($keys.Count) { Send-Keys $keys; Log "Signal seen: pressed $(Format-Hotkey $keys) ($(Get-RecName $rec)) after $wait s." }
+        if ($rec -eq 'nvidia' -and $keys.Count -and $irBefore -ne $false) { Undo-ReplayOff $keys }
         elseif ($rec -eq 'none') { Log 'Signal seen, but no recorder was found (NVIDIA, AMD or OBS).' }
         else { Log "Signal seen: SaveHotkey is ""none"", so no key was pressed (waiting for a clip anyway)." }
         $dir = Get-ClipFolder $rec
@@ -551,6 +573,35 @@ function Read-ReplayState {
     $ms = [regex]::Matches($text, 'ShadowPlayService\s+IR (Enabled|Started|Disabled)\b|GetInstantReplayEnableStatus returns:\s*\{\s*"status":\s*(true|false)|instant replay was disabled')
     if ($ms.Count) { $script:irActual = -not ($ms[$ms.Count - 1].Value -match 'Disabled|false|was disabled') }   # the newest one wins
     $script:irTail = if ($text.Length -gt 400) { $text.Substring($text.Length - 400) } else { $text }   # a status block cut in half
+}
+# NVIDIA's Instant Replay on/off shortcut: its own setting (DVRToggle), else Alt+Shift+F10.
+function Get-ToggleKeys {
+    $keys = @(0x12, 0x10, 0x79)
+    try {
+        $j = Get-Content $nvSettings -Raw -ErrorAction Stop | ConvertFrom-Json
+        if (@($j.settings.shortcuts.DVRToggle).Count -ge 2) { $keys = @($j.settings.shortcuts.DVRToggle | % { [int]$_ }) }
+    } catch { }
+    , $keys
+}
+# Replay was on, DingCam pressed the save shortcut, and NVIDIA's log now says replay went OFF: the press itself switched
+# it off (it arrived as the on/off shortcut). That also flips NVIDIA's saved setting to off, so Ensure-Replay would take
+# it for the player's choice and leave it. Switch it straight back on, so the next moment still gets a clip.
+function Undo-ReplayOff($saveKeys) {
+    Start-Sleep -Milliseconds 1500
+    Read-ReplayState
+    if ($script:irActual -ne $false) { return }
+    $toggle = Get-ToggleKeys
+    Log "Instant Replay went OFF right after DingCam pressed $(Format-Hotkey $saveKeys). Turning it back on with $(Format-Hotkey $toggle)."
+    Send-Keys $toggle
+    Start-Sleep -Seconds 3
+    Read-ReplayState
+    if ($script:irActual) {
+        Log 'Instant Replay is back on.'
+        Notify 'DingCam: Instant Replay switched back on' 'Replay was switched off by mistake while saving a clip. DingCam turned it back on, so the next clips will save. This clip may be missing.'
+    } else {
+        Log "Could not confirm Instant Replay is back on."
+        Notify 'DingCam: NVIDIA Instant Replay is OFF' 'Clips will not be saved. Press Alt+Z and turn Instant Replay on.'
+    }
 }
 function Ensure-Replay {
     if ($cfg.Recorder -and ([string]$cfg.Recorder).ToLower() -ne 'nvidia') { return }   # you chose another recorder
